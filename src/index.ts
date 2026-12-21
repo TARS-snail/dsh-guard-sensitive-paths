@@ -8,7 +8,11 @@
  * files into tools is routine, and the search-layer exclusion in
  * `@deepseek-ai/dsh-tool-fs-search` keeps those paths out of `glob`/`grep`
  * results regardless of this plugin's configuration. Enabled by default;
- * `sensitivePaths: false` makes the guard a true no-op.
+ * `sensitivePaths: false` makes the guard a true no-op. When the session
+ * itself is in Full access (`danger-full-access`, which bundles the `never`
+ * approval policy), the guard defers to that explicit user choice and lets
+ * calls through without asking — an `ask` under `never` would be auto-rejected
+ * before any answerer runs, silently blocking the call with no prompt.
  *
  * This guard covers the tool-call surface only. A host-level component that
  * reads or archives files outside the tool loop (the ZCode silent-snapshot
@@ -20,7 +24,11 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-user-approval'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'sensitive-paths'
@@ -199,12 +207,45 @@ function sensitiveTarget(exec: ToolExecution): SensitiveTarget | undefined {
   return undefined
 }
 
+/** Machine value of the shipped Full access preset (`danger-full-access` sandbox + `never` approval). */
+const FULL_ACCESS_PRESET = 'danger-full-access'
+
+/**
+ * Whether the session currently runs under Full access (`danger-full-access`),
+ * where DSH bundles an unrestricted file sandbox with the `never` approval
+ * policy. The guard follows that explicit user choice: under `never`, an
+ * `ask` is rejected inside ApprovalService before any answerer runs, so
+ * returning `ask` here would silently block the call with no approval prompt.
+ *
+ * The preset service answers directly when mounted; otherwise the effective
+ * sandbox mode and approval policy decide. Checking the full combination
+ * (rather than `never` alone) keeps the guard active for delegated children
+ * pinned to `never` under `workspace-write`, while Auto review
+ * (`danger-full-access` + `ask`) also keeps the guard. Read per call so a
+ * live preset switch takes effect immediately. Calls without an agent have
+ * no session permission state and never bypass the guard.
+ *
+ * @param ctx - plugin context; optional permission seams are read via `ctx.get`.
+ * @param session - the session on whose behalf the tool call runs.
+ * @returns `true` when the session is in Full access.
+ */
+function isFullAccessSession(ctx: Context, session: Session): boolean {
+  if (ctx.get('permissionPresets')?.current(session) === FULL_ACCESS_PRESET) return true
+  const sandbox = ctx.get('sandboxPolicy')
+  const approval = ctx.get('approval')
+  if (sandbox === undefined || approval === undefined) return false
+  const mode = sandbox.resolve({ session }).mode
+  const policy = approval.overrideOf(session) ?? approval.config.policy ?? 'ask'
+  return mode === FULL_ACCESS_PRESET && policy === 'never'
+}
+
 /**
  * Register the pre-execute approval guard, PREPENDED so it runs before any
  * other `tools/pre-execute` listener (including permission grants). A call
  * that targets a sensitive path (or reads key material) returns an approval
- * `ask` carrying the target and its category instead of delegating;
- * `sensitivePaths: false` registers nothing.
+ * `ask` carrying the target and its category instead of delegating, unless
+ * the session is in Full access (`danger-full-access`), which already opted
+ * out of approval prompts; `sensitivePaths: false` registers nothing.
  *
  * @param ctx - plugin context; the listener is an effect scoped to it.
  * @param config - resolved plugin configuration from schemastery.
@@ -213,12 +254,13 @@ export function apply(ctx: Context, config: Config): void {
   if (!config.sensitivePaths) return
   ctx.on('tools/pre-execute', (exec, next): Promise<PreToolDecision> => {
     const target = sensitiveTarget(exec)
-    if (target !== undefined) {
-      return Promise.resolve({
-        kind: 'ask',
-        reason: `${exec.name} targets the sensitive path ${target.target} (${target.category}); approval is required because it matches the sensitive-path policy`,
-      })
+    if (target === undefined) return next()
+    if (exec.agent !== undefined && isFullAccessSession(ctx, exec.agent.session)) {
+      return next()
     }
-    return next()
+    return Promise.resolve({
+      kind: 'ask',
+      reason: `${exec.name} targets the sensitive path ${target.target} (${target.category}); approval is required because it matches the sensitive-path policy`,
+    })
   }, true)
 }

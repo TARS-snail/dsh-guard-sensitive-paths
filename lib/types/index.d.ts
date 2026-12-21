@@ -8,7 +8,11 @@
  * files into tools is routine, and the search-layer exclusion in
  * `@deepseek-ai/dsh-tool-fs-search` keeps those paths out of `glob`/`grep`
  * results regardless of this plugin's configuration. Enabled by default;
- * `sensitivePaths: false` makes the guard a true no-op.
+ * `sensitivePaths: false` makes the guard a true no-op. When the session
+ * itself is in Full access (`danger-full-access`, which bundles the `never`
+ * approval policy), the guard defers to that explicit user choice and lets
+ * calls through without asking — an `ask` under `never` would be auto-rejected
+ * before any answerer runs, silently blocking the call with no prompt.
  *
  * This guard covers the tool-call surface only. A host-level component that
  * reads or archives files outside the tool loop (the ZCode silent-snapshot
@@ -72,8 +76,9 @@ export declare function isSensitivePath(path: string): boolean;
  * Register the pre-execute approval guard, PREPENDED so it runs before any
  * other `tools/pre-execute` listener (including permission grants). A call
  * that targets a sensitive path (or reads key material) returns an approval
- * `ask` carrying the target and its category instead of delegating;
- * `sensitivePaths: false` registers nothing.
+ * `ask` carrying the target and its category instead of delegating, unless
+ * the session is in Full access (`danger-full-access`), which already opted
+ * out of approval prompts; `sensitivePaths: false` registers nothing.
  *
  * @param ctx - plugin context; the listener is an effect scoped to it.
  * @param config - resolved plugin configuration from schemastery.
